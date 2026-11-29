@@ -1,0 +1,29 @@
+name: linkforge
+description: "LinkForge - 一键生成永久直链的安卓工具 (Material 3 Expressive)"
+publish_to: 'none'
+version: 5.0.0+5
+
+environment:
+  sdk: '>=3.13.0 <4.0.0'
+  flutter: '>=3.47.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  material_3_expressive: ^1.2.0
+  http: ^1.6.0
+  shared_preferences: ^2.5.6
+  file_picker: ^13.4.1
+  url_launcher: ^6.3.3
+  provider: ^6.1.5
+  flutter_local_notifications: ^19.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
