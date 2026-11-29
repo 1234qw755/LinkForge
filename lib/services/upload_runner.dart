@@ -58,7 +58,9 @@ Future<void> runUpload({
   final failReasons = <String>[];
   String? usedNode;
   int success = 0;
-  // 锁定节点时只尝试它一个；自动优选时才遍历全部顺序换线。
+  // 锁定节点（用户手动指定）时**只用这一个节点**，成功失败都显示它，
+  // 不偷偷换到别的线路——这是用户明确要求的「选了 A 就传 A」。
+  // 失败时把原因说清楚，由用户决定要不要改用自动优选。
   final attemptNodes = lockedNode != null ? <Node>[lockedNode] : nodeOrder;
 
   // 上传期间显示常驻前台服务通知：让系统把 App 视为「正在使用」，
@@ -129,8 +131,7 @@ Future<void> runUpload({
         }
       }
       if (uploaded) success++;
-      else failNames.add(f.name);
-    }
+      else failNames.add(f.name);    }
 
     if (control.cancelled) return;
     state.finish(

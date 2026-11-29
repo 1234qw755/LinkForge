@@ -1,7 +1,7 @@
 name: linkforge
 description: "LinkForge - 一键生成永久直链的安卓工具 (Material 3 Expressive)"
 publish_to: 'none'
-version: 5.0.0+5
+version: 5.1.0+6
 
 environment:
   sdk: '>=3.13.0 <4.0.0'

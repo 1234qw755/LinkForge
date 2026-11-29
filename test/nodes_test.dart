@@ -43,11 +43,11 @@ void main() {
   test('各协议字段映射正确', () {
     Node byId(String id) => publicNodes.firstWhere((n) => n.id == id);
 
-    expect(fileField(byId('gofile-1')), 'file');
+    expect(fileField(byId('gofile-eu-1')), 'file');
     expect(fileField(byId('quax')), 'files[]');
     expect(fileField(byId('bashapp')), 'file');
     expect(fileField(byId('filebin')), 'file');
-    expect(fileField(byId('picui')), 'file');
+    expect(fileField(byId('cn-picui')), 'file');
     expect(fileField(byId('qurl')), isNull, reason: 'qurl 走 PUT 裸数据');
 
     expect(extraHeaders(byId('filebin'), 'a.txt')['filename'], 'a.txt');
@@ -55,11 +55,11 @@ void main() {
     expect(extraHeaders(byId('quax'))['Referer'], 'https://qu.ax/');
 
     expect(isPut(byId('qurl')), isTrue);
-    expect(isPut(byId('gofile-1')), isFalse);
+    expect(isPut(byId('gofile-eu-1')), isFalse);
 
     // qurl 的端点需拼接文件名才能 PUT 上传。
     expect(endpointWithName(byId('qurl'), 'a.txt'), 'https://qurl.sh/a.txt');
-    expect(endpointWithName(byId('gofile-1'), 'a.txt'), isNull);
+    expect(endpointWithName(byId('gofile-eu-1'), 'a.txt'), isNull);
   });
 
   group('节点排序规则', () {

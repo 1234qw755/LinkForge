@@ -46,6 +46,8 @@ class I18n {
   static String get done => t('完成', 'Done');
   static String get tapToView => t(' · 点击查看', ' · Tap to view');
   static String get partial => t('（部分失败）', ' (partial)');
+  static String get retryAuto =>
+      t('改用自动优选重试', 'Retry with auto-pick');
 
   // 设置页
   static String get appearance => t('外观', 'Appearance');

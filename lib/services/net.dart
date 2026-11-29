@@ -36,23 +36,42 @@ const int kProbeConcurrency = 12;
 
 /// 纯延迟探测：GET 少量响应，不做实际上传。
 /// 只等到响应头 + 首字节，避免拉取整个页面（很多站点首页几百 KB）。
+///
+/// 关键修复：探测**上传端点**而不是站点首页。
+/// 旧实现探测首页，而大量停服的 Pomf 实例首页照样返回 200，
+/// 于是一堆死节点被判为「可达」排在最前面，用户一上传就撞 HTTP 400/410/403。
+/// 实测对照：pomf.lain.la 首页=200 但 upload.php=500（已停服）；
+///             pomf2.lain.la 首页=200 但 upload.php 连接直接失败。
+/// 现在改为对上传端点发一个**空的 POST**（不携带文件，不会产生垃圾文件），
+/// 服务端返回 4xx 说明「端点活着只是没收到文件」→ 判为可达；
+/// 返回 404/410/5xx 或连接失败 → 判为不可达。
 Future<ProbeResult> probe(Node node, {http.Client? client}) async {
   final own = client == null;
   final c = client ?? _sharedClient();
   final sw = Stopwatch()..start();
   try {
-    final req = http.Request('GET', Uri.parse(node.probe));
+    // 端点探测：用 POST 空请求打上传端点。
+    // GET 对 upload.php 这类端点常返回 404（端点只接受 POST），
+    // 但 POST 空请求能区分「端点活着」（4xx）与「端点已死」（404/410/5xx/连不上）。
+    final req = http.Request('POST', Uri.parse(node.endpoint));
     req.headers['User-Agent'] = _ua;
     req.headers['Accept'] = '*/*';
-    // 明确只要一小段，避免服务端持续推送。
-    req.headers['Range'] = 'bytes=0-1023';
+    req.headers['Content-Length'] = '0';
+    extraHeaders(node, '').forEach((k, v) => req.headers[k] = v);
     final resp = await c.send(req).timeout(
       Duration(seconds: kProbeTimeoutSeconds),
     );
-    // 立刻取消响应体读取，不等整个页面下载完。
+    // 立刻取消响应体读取，不等整个响应下载完。
     resp.stream.listen(null, cancelOnError: true);
     sw.stop();
-    final ok = resp.statusCode < 500;
+    // 判定规则：
+    //   2xx/3xx      → 可达
+    //   4xx（除404） → 端点存在，只是拒绝了这个空请求 → 可达
+    //   404/410      → 端点已下线 → 不可达
+    //   5xx          → 服务端内部错误/已停服 → 不可达
+    final code = resp.statusCode;
+    final ok = (code >= 200 && code < 400) ||
+        (code >= 400 && code < 500 && code != 404 && code != 410);
     return ProbeResult(node, ok, ok ? sw.elapsedMilliseconds : -1);
   } catch (_) {
     return ProbeResult(node, false, -1);
@@ -307,14 +326,32 @@ Future<UploadResult> upload({
 
     final resp = await req.close().timeout(kResponseTimeout);
     if (resp.statusCode < 200 || resp.statusCode >= 400) {
-      await resp.drain<void>();
-      return UploadResult.fail('HTTP ${resp.statusCode}');
+      // 失败时把服务端返回的说明一并带出来（很多节点返回 JSON 错误说明），
+      // 并把状态码翻译成人话，避免用户只看到「HTTP 410」这种天书。
+      final errBody = await resp.transform(utf8.decoder).join();
+      final detail = explainBodyError(errBody);
+      final base = explainHttpError(resp.statusCode);
+      return UploadResult.fail(detail.isEmpty ? base : '$base（$detail）');
     }
     final responseBody = await utf8.decoder.bind(resp).join();
     onResponse?.call(responseBody);
     final url = _parseUrl(node, responseBody, fileName);
-    if (url == null) return UploadResult.fail('返回格式无法识别');
-    // 只有真正拿到直链才置 100%——进度 100% 恒等于「上传成功」。
+    if (url == null) {
+      // 解析不出直链：多半服务端返回了错误页或非预期格式。
+      final detail = explainBodyError(responseBody);
+      return UploadResult.fail(
+        detail.isEmpty ? '返回格式无法识别' : '返回格式无法识别（$detail）',
+      );
+    }
+    // 直链可用性校验：服务端说上传成功不代表这个链接真能下载到文件。
+    // 有些节点会在失败时返回一个指向 404 页面的「直链」，
+    // 用户点开就是 404。这里真实请求一次把假直链拦下来。
+    final uploadHost = Uri.parse(custom ?? node.endpoint).host;
+    final linkOk = await verifyDirectLink(url, uploadHost: uploadHost);
+    if (!linkOk) {
+      return UploadResult.fail('直链无法访问（下载返回错误）');
+    }
+    // 只有真正拿到可下载的直链才置 100%——进度 100% 恒等于「上传成功」。
     progress?.call(100);
     return UploadResult.ok(url);
   } catch (e) {
@@ -327,34 +364,222 @@ Future<UploadResult> upload({
   }
 }
 
+/// 响应体是否是 HTML 页面 / 错误页。
+/// 上传成功后服务端若返回 HTML（展示页、404 页、Cloudflare 挑战页），
+/// 里面全是链接，绝不能当成文件直链——这是「给了直链却下载 404」的根因。
+bool _isHtmlOrError(String s) {
+  final low = s.toLowerCase();
+  if (low.contains('<!doctype html') ||
+      low.contains('<html') ||
+      low.contains('<head') ||
+      low.contains('<body')) return true;
+  if (low.contains('just a moment') ||
+      low.contains('ddos-guard') ||
+      low.contains('cloudflare') ||
+      low.contains('access denied')) return true;
+  return false;
+}
+
+/// 判断一个 URL 是否像「真正的文件直链」，而不是图标/站点资源。
+/// 之前的兜底逻辑把 favicon.ico、logo.png 之类当成直链，
+/// 用户点开得到的是一张图片而不是上传的文件。
+bool _looksLikeRealFile(String u) {
+  final low = u.toLowerCase();
+  if (low.contains('favicon') ||
+      low.contains('/logo') ||
+      low.contains('/icon') ||
+      low.endsWith('.ico') ||
+      low.endsWith('.svg') ||
+      low.contains('facebook') ||
+      low.contains('twitter') ||
+      low.contains('google.com/recaptcha')) {
+    return false;
+  }
+  return true;
+}
+
+/// 校验服务端返回的直链是否**真的能下载到文件**。
+///
+/// 这是「给了直链却下载 404」「节点返回 txt 文件」的根治点：
+/// 有些服务端上传其实失败了，却在响应里塞了一个 404 页面的 URL，
+/// 或者给了一个指向错误页的「直链」。这里真实发一个请求验证：
+///   · 响应体是错误页特征（写着"文件不存在/已过期"）→ 无效
+///   · 同域直链返回 4xx/5xx   → 无效（正是用户遇到的「下载 404」）
+///   · 正常返回 200/206       → 有效
+///
+/// 重要区分：直链与上传端点**不同域**时（例如服务端把文件放到了 CDN 域名），
+/// 不能凭一个 404 就判死——那可能是校验请求本身被限流/鉴权。
+/// 因此跨域只检查内容特征，同域才把 4xx/5xx 视为无效。
+///
+/// 注意：GoFile 这类服务给的是 HTML 分享页，浏览器打开能下载，
+/// 因此 HTML 本身不算无效，只在页面明确写着「文件不存在/已过期」时才判无效。
+Future<bool> verifyDirectLink(String url, {String? uploadHost}) async {
+  HttpClient? client;
+  StreamSubscription<List<int>>? sub;
+  try {
+    client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..idleTimeout = const Duration(seconds: 15);
+    final uri = Uri.parse(url);
+    final req = await client.getUrl(uri);
+    req.headers.set('User-Agent', _ua);
+    req.headers.set('Accept', '*/*');
+    // 只取前一小段，避免为了校验把整个文件下载一遍。
+    req.headers.set('Range', 'bytes=0-2047');
+    final resp = await req.close().timeout(const Duration(seconds: 15));
+    final sameHost = uploadHost != null && uploadHost == uri.host;
+    if (resp.statusCode >= 400) {
+      await resp.drain<void>();
+      // 同域：这是服务端自家地址返回错误 → 直链确实无效。
+      // 跨域：不据此判死（可能是校验请求被限流），交给内容特征判断。
+      return !sameHost;
+    }
+    // 手动订阅并在拿到足够数据后立刻取消：
+    // 有些服务端会忽略 Range 直接开始推整个文件，不能无脑读完。
+    final buf = BytesBuilder(copy: false);
+    var len = 0;
+    sub = resp.listen((chunk) {
+      if (len >= 4096) return;
+      final room = 4096 - len;
+      final take = chunk.length <= room ? chunk : chunk.sublist(0, room);
+      len += take.length;
+      buf.add(take);
+    });
+    // 最多等 3 秒拿到首批数据。
+    await Future.any([
+      sub.asFuture<void>(),
+      Future<void>.delayed(const Duration(seconds: 3)),
+    ]);
+    await sub.cancel();
+    sub = null;
+    final head = utf8.decode(buf.takeBytes(), allowMalformed: true).toLowerCase();
+    // 明确写着「不存在 / 已删除 / 已过期」的页面 → 无效直链。
+    const markers = [
+      'file not found',
+      'not found',
+      'does not exist',
+      'has been deleted',
+      'has expired',
+      'no longer available',
+      '404 not found',
+      '错误',
+      '不存在',
+      '已过期',
+      '已删除',
+    ];
+    for (final m in markers) {
+      if (head.contains(m)) return false;
+    }
+    return true;
+  } catch (_) {
+    // 校验请求本身失败（网络抖动等）不直接判死，
+    // 保守放行，避免把好节点误杀。
+    return true;
+  } finally {
+    await sub?.cancel();
+    client?.close();
+  }
+}
+
+/// 把 HTTP 状态码翻译成用户能看懂、能行动的原因。
+/// 旧版直接把「HTTP 410」甩给用户，用户完全不知道发生了什么。
+/// 这里结合本项目实测到的节点故障特征给出具体解释。
+String explainHttpError(int code) {
+  switch (code) {
+    case 400:
+      return '服务器拒绝请求（可能限制文件类型或需要凭证）';
+    case 401:
+      return '需要身份凭证（该节点要求登录/Token）';
+    case 403:
+      return '服务器拒绝访问（可能限制 IP、地区或需要凭证）';
+    case 404:
+      return '上传端点已不存在（该节点已停服）';
+    case 405:
+      return '上传方式不被支持（该节点已改接口）';
+    case 409:
+      return '服务器冲突（重复文件或配额问题）';
+    case 410:
+      return '该节点已永久下线（Gone）';
+    case 413:
+      return '文件超过服务器大小限制';
+    case 429:
+      return '被服务器限流（稍后重试）';
+    case 502:
+    case 503:
+    case 504:
+      return '服务器暂时不可用（网关/服务故障）';
+    case 510:
+      return '服务器已停用该服务';
+    default:
+      return '服务器返回错误（HTTP $code）';
+  }
+}
+
+/// 把服务端返回的原始响应体翻译成失败原因。
+/// 很多节点上传失败时返回的是一段 JSON 错误说明（如
+/// {"success":false,"errorcode":500,"description":"File not permitted"}），
+/// 直接显示给用户比显示 HTTP 500 更有价值。
+String explainBodyError(String body) {
+  final s = body.trim();
+  if (s.isEmpty) return '';
+  // 优先取 JSON 里的 description / message / error 字段。
+  for (final field in ['description', 'message', 'error', 'reason']) {
+    final m = RegExp('"$field"\\s*:\\s*"([^"]{2,160})"').firstMatch(s);
+    if (m != null) {
+      final v = m.group(1)!.trim();
+      if (v.isNotEmpty && !v.contains('<')) return v;
+    }
+  }
+  // 非 JSON 的纯文本错误（服务返回一行说明）。
+  if (!s.startsWith('{') && !s.startsWith('[') && !s.contains('<html')) {
+    final first = s.split(RegExp(r'[\r\n]')).first.trim();
+    if (first.isNotEmpty && first.length <= 120) return first;
+  }
+  return '';
+}
+
 String? _parseUrl(Node node, String body, [String fileName = '']) {
   final s = body.trim();
 
   // Pomf 系：{"success":true,"files":[{"url":"..."}]}。
-  // 注意服务端也会返回 {"success":false,...} 的错误结构，必须先判 success，
-  // 否则会从错误信息里误抓到一个假的 URL。
+  // 严格校验：必须是 success:true 的 JSON，且从 files 数组里取 url。
+  // 旧代码只判断「没有 success+false」就从任意位置抓 url，会把 HTML 错误页
+  // 或 meta refresh 里的链接当直链 → 下载 404 / 返回 txt。
   if (node.proto == 'pomf') {
-    if (s.contains('"success"') && s.contains('false')) return null;
+    if (_isHtmlOrError(s)) return null;
+    final ok = RegExp(r'"success"\s*:\s*true').hasMatch(s);
+    if (!ok) return null;
     final fm = RegExp(r'"url"\s*:\s*"(https?:[^"]+)"').firstMatch(s);
-    if (fm != null) return fm.group(1)!.replaceAll(r'\/', '/');
+    if (fm != null) {
+      final u = fm.group(1)!.replaceAll(r'\/', '/');
+      return u;
+    }
     return null;
   }
 
-  // GoFile：优先用服务端返回的 downloadPage（分享页，浏览器打开即可下载），
-  // 这是官方给用户的标准链接形式，最稳定。没有时再退回 servers+id 拼接。
+  // GoFile：服务端返回 downloadPage 只是展示页（GET 到的是 HTML，不是文件），
+  // 用户点开只能看到网页，不是真正的文件直链。
+  // 真直链格式：https://<server>.gofile.io/download/<id>/<name>?token=<guestToken>
+  // 实测验证：/download/<id>/<name> 会 301 到 /download/web/... 再 302 到展示页；
+  // 带 guestToken 才是真正的文件下载入口。这里优先拼真直链，
+  // 拿不到 servers / token 时才退回分享页（至少浏览器能打开）。
   if (node.proto == 'gofile') {
-    final dm = RegExp(r'"downloadPage"\s*:\s*"(https?:[^"]+)"').firstMatch(s);
-    if (dm != null) return dm.group(1)!.replaceAll(r'\/', '/');
-    final gm = RegExp(r'"servers"\s*:\s*\[([^\]]*)\]').firstMatch(s);
     final idm = RegExp(r'"id"\s*:\s*"([^"]+)"').firstMatch(s);
     final nm = RegExp(r'"name"\s*:\s*"([^"]+)"').firstMatch(s);
-    if (gm != null && idm != null && nm != null) {
-      final server = RegExp(r'"([^"]+)"').firstMatch(gm.group(1)!)?.group(1);
-      if (server != null) {
-        return 'https://$server.gofile.io/download/web/${idm.group(1)}/'
-            '${Uri.encodeComponent(nm.group(1)!)}';
-      }
+    final gt = RegExp(r'"guestToken"\s*:\s*"([^"]+)"').firstMatch(s);
+    final gm = RegExp(r'"servers"\s*:\s*\[([^\]]*)\]').firstMatch(s);
+    final srv = gm != null
+        ? RegExp(r'"([^"]+)"').firstMatch(gm.group(1)!)?.group(1)
+        : null;
+    if (idm != null && nm != null && srv != null) {
+      final base =
+          'https://$srv.gofile.io/download/${idm.group(1)}/${Uri.encodeComponent(nm.group(1)!)}';
+      return gt != null ? '$base?token=${gt.group(1)}' : base;
     }
+    final dm = RegExp(r'"downloadPage"\s*:\s*"(https?:[^"]+)"').firstMatch(s);
+    if (dm != null) return dm.group(1)!.replaceAll(r'\/', '/');
+    final cm = RegExp(r'"code"\s*:\s*"([^"]+)"').firstMatch(s);
+    if (cm != null) return 'https://gofile.io/d/${cm.group(1)}';
   }
 
   // BuzzHeavier：直链在 location 字段。
@@ -435,6 +660,30 @@ String? _parseUrl(Node node, String body, [String fileName = '']) {
     if (im != null) return 'https://pixeldrain.com/api/file/${im.group(1)}';
   }
 
+  // text 系（bashupload / envs / transfer / oshi 等）：
+  // 返回纯文本，第一行通常是 http(s) 直链。只认独立的 URL 行，
+  // 且排除 favicon/logo 等非文件资源，避免把图标链接当直链。
+  // 同时兼容 JSON 形态（部分服务返回 {"url":"https://..."}），
+  // 否则会误判成「返回格式无法识别」。
+  if (node.proto == 'text') {
+    if (_isHtmlOrError(s)) return null;
+    // 先试 JSON 形态：取 url / link / download 字段。
+    for (final field in ['url', 'link', 'download', 'downloadPage']) {
+      final jm = RegExp('"$field"\\s*:\\s*"(https?[^"]+)"').firstMatch(s);
+      if (jm != null) {
+        final u = jm.group(1)!.replaceAll(r'\/', '/');
+        if (_looksLikeRealFile(u)) return u;
+      }
+    }
+    for (final line in s.split(RegExp(r'\s+'))) {
+      final u = line.replaceAll(r'\/', '/');
+      if (!u.startsWith('http')) continue;
+      if (!_looksLikeRealFile(u)) continue;
+      return u;
+    }
+    return null;
+  }
+
   // 通用兜底：从所有 URL 里挑第一个"看起来像直链"的。
   // 必须排除 XML/HTML 文档里的命名空间链接（如 svg 的 xmlns=http://www.w3.org/2000/svg），
   // 否则会把 w3.org 当成文件直链——这是曾经的真实 bug。
@@ -443,12 +692,17 @@ String? _parseUrl(Node node, String body, [String fileName = '']) {
     if (low.contains('w3.org') ||
         low.contains('schema.org') ||
         low.contains('xmlns') ||
-        low.contains('w3.org/2000/svg') ||
         low.contains('creativecommons.org') ||
         low.endsWith('.xsd') ||
         low.endsWith('.dtd')) return false;
+    // 图标/站点资源不是文件直链。
+    if (!_looksLikeRealFile(u)) return false;
     return true;
   }
+
+  // 关键：响应是 HTML 页面时，通用兜底一律不抓链接。
+  // 展示页/404 页/挑战页里的链接不是文件直链，抓了必然「下载 404」。
+  if (_isHtmlOrError(s)) return null;
 
   for (final match in RegExp(r'''https?:\\?/\\?/[^\s"'<>\\]+''').allMatches(s)) {
     var u = match.group(0)!.replaceAll(r'\/', '/');

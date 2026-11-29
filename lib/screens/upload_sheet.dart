@@ -292,7 +292,14 @@ class _UploadSheetState extends State<UploadSheet> {
               // 上传中/完成时的进度 + 结果
               if (state.uploading || state.done) ...[
                 const SizedBox(height: 16),
-                _ProgressSection(state: state, dark: dark),
+                _ProgressSection(
+                  state: state,
+                  dark: dark,
+                  onRetryAuto: () {
+                    setState(() => selectedNodeId = '');
+                    _startUpload();
+                  },
+                ),
               ],
 
               const SizedBox(height: 18),
@@ -356,7 +363,13 @@ class _UploadSheetState extends State<UploadSheet> {
 class _ProgressSection extends StatelessWidget {
   final AppState state;
   final bool dark;
-  const _ProgressSection({required this.state, required this.dark});
+  /// 用户手动指定的节点失败时，点了这个回调就切回自动优选重试。
+  final VoidCallback? onRetryAuto;
+  const _ProgressSection({
+    required this.state,
+    required this.dark,
+    this.onRetryAuto,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -434,6 +447,29 @@ class _ProgressSection extends StatelessWidget {
                   '${state.reasons.length} nodes failed'),
               style: const TextStyle(fontSize: 10, color: AppColors.outline),
             ),
+          // 用户手动指定的节点失败时，给一个明确出路：
+          // 「改用自动优选重试」——自动模式会依次尝试其它可用节点。
+          if (onRetryAuto != null) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: onRetryAuto,
+                    icon: const Icon(Icons.auto_awesome, size: 16),
+                    label: Text(
+                      I18n.retryAuto,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ],
     );

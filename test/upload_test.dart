@@ -313,7 +313,9 @@ void main() {
       );
 
       expect(result.url, isNull, reason: '错误响应不能被当成成功');
-      expect(result.error, '返回格式无法识别');
+      // 错误信息现在会带上服务端返回的具体说明，便于用户判断原因。
+      expect(result.error, contains('返回格式无法识别'));
+      expect(result.error, contains('No input file(s)'));
 
       await server.close(force: true);
     });
